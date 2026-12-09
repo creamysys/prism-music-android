@@ -1344,13 +1344,16 @@ final class Lyrics {
             Matcher tdm = HTML_TD.matcher(row);
             while (tdm.find()) cells.add(tdm.group(1));
             if (cells.size() < 2) continue;
-            List<String> origLines = null, koLines = null;
+            List<String> origLines = null, koLines = null, readLines = null;
             for (String cell : cells) {
                 List<String> lines = splitCellLines(cell);
                 if (lines.isEmpty()) continue;
                 boolean ko = majorityHangul(lines);
                 if (!ko && origLines == null && hasLetters(lines)) origLines = lines;
-                else if (ko && !isMetaCell(lines)) koLines = lines; // keep last Korean cell (translation over pronunciation)
+                else if (ko && !isMetaCell(lines)) {
+                    if (koLines != null && readLines == null) readLines = koLines; // earlier Korean cell = Hangul reading
+                    koLines = lines; // keep last Korean cell (translation over pronunciation)
+                }
             }
             if (origLines != null && koLines != null) {
                 int n = Math.min(origLines.size(), koLines.size());
@@ -1358,7 +1361,8 @@ final class Lyrics {
                     for (int i = 0; i < n; i++) {
                         String o = origLines.get(i), k = koLines.get(i);
                         if (!hasHangul(o) && hasHangul(k) && !isMetaLine(k) && !isJunkLine(o) && !isJunkLine(k)) {
-                            pairs.add(new String[]{o, k});
+                            String rd = readLines != null && readLines.size() == koLines.size() ? readLines.get(i) : null;
+                            pairs.add(new String[]{o, k, rd != null && hasHangul(rd) && !isJunkLine(rd) ? rd : null});
                         }
                     }
                 }
@@ -1522,20 +1526,44 @@ final class Lyrics {
             }
             // Collect 1..2 immediately following Hangul lines (2 lines = phonetic reading + meaning translation)
             int j = i + 1;
-            String bestKo = null;
+            String bestKo = null, reading = null;
             while (j < lines.size() && j <= i + 2) {
                 String cand = lines.get(j);
                 if (cand.length() < 2 || cand.length() > 180 || !hasHangul(cand) || isMetaLine(cand) || isJunkLine(cand)) break;
+                if (bestKo != null) reading = bestKo; // 2 Korean lines: the first is the Hangul reading
                 bestKo = cand; // overwrite phonetic line with meaning translation line when 2 Korean lines follow
                 j++;
             }
             if (bestKo != null) {
-                out.add(new String[]{a, bestKo});
+                out.add(new String[]{a, bestKo, reading});
                 i = j;
             } else {
                 i++;
             }
         }
+    }
+
+    /** Hangul reading of a Namuwiki pair {original, translation, reading}, or null. */
+    static String reading(String[] p) {
+        return p != null && p.length > 2 && p[2] != null && !p[2].trim().isEmpty() ? p[2].trim() : null;
+    }
+
+    /**
+     * Splits the text after a lyric's first " || ": "translation" or "translation || reading" (the reading is the
+     * pronunciation row; the translation may be empty). Returns {translation or null, reading or null}.
+     */
+    static String[] splitTransReading(String rest) {
+        String tr, rd = null;
+        rest = rest == null ? "" : rest.trim();
+        if (rest.startsWith("|| ")) { tr = ""; rd = rest.substring(3); }   // "orig ||  || reading": no translation
+        else {
+            int s2 = rest.indexOf(" || ");
+            if (s2 >= 0) { tr = rest.substring(0, s2); rd = rest.substring(s2 + 4); }
+            else tr = rest;
+        }
+        tr = tr.trim();
+        rd = rd == null ? null : rd.trim();
+        return new String[]{tr.isEmpty() ? null : tr, rd == null || rd.isEmpty() ? null : rd};
     }
 
     /** Matches extracted Namuwiki (original, Korean) pairs to synced Result lines and returns match count. */
@@ -1561,6 +1589,8 @@ final class Lyrics {
             }
             if (bestIdx >= 0 && bestScore >= 0.65f) {
                 l.trans = pairs.get(bestIdx)[1];
+                String rd = reading(pairs.get(bestIdx));
+                if (rd != null) l.roman = rd;   // Namuwiki's Hangul reading for the pronunciation (Aa) row
                 cursor = bestIdx + 1;
                 matched++;
             }
@@ -2167,16 +2197,21 @@ final class Lyrics {
                 String body = row.substring(end).trim();
                 if (body.isEmpty()) continue;
                 String orig = body;
-                String trans = null;
+                String trans = null, reading = null;
                 int sep = body.indexOf(" || ");
                 if (sep > 0) {
                     orig = body.substring(0, sep).trim();
-                    trans = body.substring(sep + 4).trim();
-                    if (trans.isEmpty()) trans = null;
+                    String[] tr = splitTransReading(body.substring(sep + 4));   // "translation || reading"
+                    trans = tr[0];
+                    reading = tr[1];
                 }
-                List<Word> words = trans == null ? parseEnhancedWords(orig, offsetMs) : null;
+                List<Word> words = trans == null && reading == null ? parseEnhancedWords(orig, offsetMs) : null;
                 String txt = words != null ? joinWords(words) : orig;
-                for (long tm : times) r.lines.add(new Line(tm, 0, txt, trans, words));
+                for (long tm : times) {
+                    Line ln = new Line(tm, 0, txt, trans, words);
+                    ln.roman = reading;
+                    r.lines.add(ln);
+                }
             }
             r.lines.sort((a, b) -> Long.compare(a.time, b.time));
             r.synced = !r.lines.isEmpty();
@@ -2190,8 +2225,12 @@ final class Lyrics {
                 int sep = s.indexOf(" || ");
                 if (sep > 0) {
                     String o = s.substring(0, sep).trim();
-                    String tr = s.substring(sep + 4).trim();
-                    if (!o.isEmpty()) r.lines.add(new Line(-1, 0, o, tr.isEmpty() ? null : tr, null));
+                    String[] tr = splitTransReading(s.substring(sep + 4));
+                    if (!o.isEmpty()) {
+                        Line ln = new Line(-1, 0, o, tr[0], null);
+                        ln.roman = tr[1];
+                        r.lines.add(ln);
+                    }
                 } else {
                     r.lines.add(new Line(-1, s));
                 }
@@ -2213,9 +2252,10 @@ final class Lyrics {
                 sb.append(String.format(Locale.US, "[%02d:%02d.%02d]", min, sec, cs));
             }
             sb.append(l.text.trim());
-            if (l.trans != null && !l.trans.trim().isEmpty()) {
-                sb.append(" || ").append(l.trans.trim());
-            }
+            boolean hasTr = l.trans != null && !l.trans.trim().isEmpty();
+            boolean hasRd = l.roman != null && !l.roman.trim().isEmpty();
+            if (hasTr || hasRd) sb.append(" || ").append(hasTr ? l.trans.trim() : "");
+            if (hasRd) sb.append(" || ").append(l.roman.trim());   // pronunciation row (e.g. Namuwiki's Hangul reading)
             sb.append('\n');
         }
         return sb.toString().trim();
@@ -2311,7 +2351,9 @@ final class Lyrics {
         if (nm.pairs.size() >= 3) {
             for (String[] p : nm.pairs) {
                 sb.append(p[0]);
-                if (p[1] != null && !p[1].isEmpty()) sb.append(" || ").append(p[1]);
+                String rd = reading(p);
+                if ((p[1] != null && !p[1].isEmpty()) || rd != null) sb.append(" || ").append(p[1] == null ? "" : p[1]);
+                if (rd != null) sb.append(" || ").append(rd);
                 sb.append('\n');
             }
         } else {

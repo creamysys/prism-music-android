@@ -299,7 +299,11 @@ final class LyricsTranslate {
         if (c == null) c = Img.appContext;
         if (c == null || r == null || r.lines.isEmpty()) return null;
         String target = appLang(c);
-        String key = trackId + "|" + r.source + "|" + r.lines.size() + "|" + (romanize ? "ro" : target);
+        // the lyrics' own rows are part of the key: importing Namuwiki readings into saved lyrics with the same line
+        // count must not keep showing the Google romanization cached earlier
+        int own = 0;
+        for (Lyrics.Line l : r.lines) own = own * 31 + java.util.Objects.hashCode(romanize ? l.roman : l.trans);
+        String key = trackId + "|" + r.source + "|" + r.lines.size() + "|" + own + "|" + (romanize ? "ro" : target);
         synchronized (OD_CACHE) { OnDemand hit = OD_CACHE.get(key); if (hit != null) return hit; }
         OnDemand od = new OnDemand();
         od.lines = new String[r.lines.size()];
